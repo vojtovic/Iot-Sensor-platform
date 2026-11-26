@@ -721,5 +721,40 @@ namespace api.Endpoints
                 }
             );
         }
+        public static void DeleteDevice(this RouteGroupBuilder appRoute)
+        {
+
+            appRoute.MapDelete(
+                "/devices/{id}/delete",
+                async (AppDbContext iot, int id, IMqttBus mqtt, IDeviceProvisioner provisioner, CancellationToken ct) =>
+                {
+                    var device = await iot
+                        .Devices.Where(d => d.Id == id)
+                        .FirstOrDefaultAsync(ct);
+
+                    if (device is null)
+                    {
+                        return Results.NotFound(new { message = "Device not found" });
+                    }
+                    if (device.Status == DeviceStatus.Approved || device.Status == DeviceStatus.Disabled)
+                    {
+                        var result = await provisioner.DeleteDeviceProv(device.HardwareId, ct);
+                        string topic = $"iot/v1/{device.HardwareId}/config";
+                        if (result != true)
+                        {
+                            return Results.Problem(
+                                $"Failed to delete {device.HardwareId}",
+                                statusCode: 502
+                                                    );
+                        }
+                        await mqtt.PublishAsync(topic, "", ct, true);
+                    }
+
+                    iot.Devices.Remove(device);
+                    await iot.SaveChangesAsync(ct);
+                    return Results.NoContent();
+                }
+            );
+        }
     }
 }

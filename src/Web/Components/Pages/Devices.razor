@@ -4,7 +4,7 @@
 @inject IHttpClientFactory HttpFactory
 @inject IConfiguration Config
 @rendermode InteractiveServer
-
+@inject IJSRuntime JS
 
 <PageTitle>Devices</PageTitle>
 <h1>Devices</h1>
@@ -124,9 +124,17 @@ else
                                                         </tbody>
                                                         </table>
                                                         }
+
+
+                                                        <div class="d-flex gap-2 mb-3">
+                                                                                                                                    <button class="btn btn-sm btn-outline-danger" @onclick:stopPropagation="true" @onclick="() => DeleteDevice(b.Id,b.Status)">Delete Device</button>
+                                                                                                                                </div>
+
+
+
                                                     </td>
 
-                            </tr>
+                                                                                </tr>
 }
 
 
@@ -251,6 +259,38 @@ else
                 }
 
         }
+
+        private async Task DeleteDevice(int deviceId, DeviceStatus status){
+                    var api = HttpFactory.CreateClient("Api");
+
+                    if(status == DeviceStatus.Approved){
+                    var invokeResult = await JS.InvokeAsync<bool>("confirm", "Do you really want to delete approved device? Measurements will be deleted ass well!!");
+                    if (invokeResult == true){
+
+                    var response = await api.DeleteAsync($"api/v1/devices/{deviceId}/delete");
+                    if(response.IsSuccessStatusCode){
+                                           message = "Device Deleted.";
+                                           await LoadDevices();
+                                       }else{
+                                           var body = await response.Content.ReadAsStringAsync();
+                                           message = $"Error {(int)response.StatusCode}: {body}";
+                                           }
+
+                    }
+                    }else{
+
+                    var response = await api.DeleteAsync($"api/v1/devices/{deviceId}/delete");
+                    if(response.IsSuccessStatusCode){
+                                           message = "Device Deleted.";
+                                           await LoadDevices();
+                                       }else{
+                                           var body = await response.Content.ReadAsStringAsync();
+                                           message = $"Error {(int)response.StatusCode}: {body}";
+                                           }
+
+                    }
+                                   }
+
 
         private async Task UpdateDeviceStatusToDisabled(int deviceId){
             var api = HttpFactory.CreateClient("Api");

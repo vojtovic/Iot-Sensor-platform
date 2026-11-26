@@ -69,6 +69,7 @@ builder.Services.AddHostedService<ClaimWorker>();
 builder.Services.AddHostedService<RetainedWorker>();
 builder.Services.AddHostedService<ConfigWorker>();
 builder.Services.AddHostedService<OnlineWorker>();
+builder.Services.AddHostedService<PendingCleanupWorker>();
 builder.Services.AddScoped<IClaimService, ClaimService>();
 builder.Services.AddSingleton<IConfigValidator, ConfigValidator>();
 builder.Services.AddSingleton<IDeviceProvisioner>(_ => new DeviceProvisioner(
@@ -177,6 +178,7 @@ api.GetSensorsTypes();
 api.GetDeviceConfig();
 api.PutDeviceConfig();
 api.GetRequestedSensorTypes();
+api.DeleteDevice();
 app.MapGet("/", () => "Hello World!");
 
 app.Run();

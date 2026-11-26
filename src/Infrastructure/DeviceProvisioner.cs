@@ -179,5 +179,19 @@ public class DeviceProvisioner : IDeviceProvisioner
         return await SendCommandAsync(payload, ct);
     }
 
+    public async Task<bool> DeleteDeviceProv(string username, CancellationToken ct)
+    {
+        var payload = JsonSerializer.Serialize(
+                    new
+                    {
+                        commands = new[] { new{
+                        command = "deleteClient",
+                        username = username,
+                     } }
+                    }
+                );
+        return await SendCommandAsync(payload, ct);
+    }
+
 
 }
