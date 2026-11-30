@@ -1,0 +1,10 @@
+# Build output and downloaded components
+build/
+managed_components/
+
+# Local config: sdkconfig contains the Wi-Fi SSID and password
+sdkconfig
+sdkconfig.old
+
+# Editor setup with machine-specific paths
+.clangd

@@ -1,0 +1,6 @@
+# Non-secret settings only. Set Wi-Fi SSID and password locally in menuconfig;
+# sdkconfig is not committed because it contains them.
+CONFIG_IDF_TARGET="esp32s3"
+# ESP32-S3 N16R8: 16 MB flash
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_EXAMPLE_MQTT_BROKER_URI="mqtts://172.20.10.5:8883"
