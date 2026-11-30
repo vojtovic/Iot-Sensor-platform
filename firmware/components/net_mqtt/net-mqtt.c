@@ -25,13 +25,83 @@ static char* s_claim_json = NULL;
 static char s_claim_topic[96];
 static Identity s_identity = {0};
 static char s_status_topic[96];
+static char s_telemetry_topic[96];
+static char s_config_ack_topic[96];
+static char s_config_topic[96];
 static bool s_has_identity;
 static esp_mqtt_client_handle_t s_client;
 static esp_timer_handle_t s_retry_timer;
-
+static bool s_connected;
+static uint32_t s_seq;
+static Config s_config = {
+    .hum_deadband = 0,
+    .temp_deadband = 0,
+    .temp_enable = true,
+    .hum_enable = true,
+    .interval = 60,
+    .max_silence = 900,
+    .version = 0
+};
 /* CA certificate of the local Mosquitto broker (ca.crt) */
 extern const uint8_t ca_crt_start[] asm("_binary_ca_crt_start");
 extern const uint8_t ca_crt_end[] asm("_binary_ca_crt_end");
+
+
+
+
+uint32_t net_mqtt_get_interval_ms(void){
+
+    return s_config.interval*1000;
+
+}
+
+esp_err_t net_mqtt_publish_telemetry(float temp, float hum, bool ok){
+    if(!s_connected || !s_has_identity){
+        return ESP_ERR_INVALID_STATE;
+    }
+    cJSON* root = cJSON_CreateObject();
+      if(root == NULL){
+          ESP_LOGE(TAG, "ERROR in makeing new json object");
+          return ESP_ERR_NO_MEM;
+      }
+      cJSON_AddNumberToObject(root, "seq", s_seq);
+      cJSON* readings =cJSON_AddArrayToObject(root, "readings");
+      cJSON *temp_obj = cJSON_CreateObject();
+      cJSON_AddStringToObject(temp_obj, "channel", "temp1");
+          cJSON_AddNumberToObject(temp_obj, "value", temp);
+          if(ok){
+              cJSON_AddNullToObject(temp_obj, "status");
+          }else{
+              cJSON_AddStringToObject(temp_obj, "status", "error");
+          }
+      cJSON_AddItemToArray(readings, temp_obj);
+      cJSON *hum_obj = cJSON_CreateObject();
+      cJSON_AddStringToObject(hum_obj, "channel", "hum1");
+          cJSON_AddNumberToObject(hum_obj, "value", hum);
+          if(ok){
+              cJSON_AddNullToObject(hum_obj, "status");
+          }else{
+              cJSON_AddStringToObject(hum_obj, "status", "error");
+          }
+      cJSON_AddItemToArray(readings, hum_obj);
+      char *json = cJSON_PrintUnformatted(root);
+      cJSON_Delete(root);
+      if(json == NULL){
+          return ESP_ERR_NO_MEM;
+      }
+      int msg_id = esp_mqtt_client_publish(s_client, s_telemetry_topic, json, 0, 1, 0);
+       cJSON_free(json);
+       if(msg_id == -1){
+           return ESP_FAIL;
+       }
+       s_seq++;
+       return ESP_OK;
+}
+static void retry_claim(void *arg){
+    ESP_LOGI(TAG,"Retrying claim.");
+    int msg_id = esp_mqtt_client_enqueue(s_client, "iot/v1/claim/request", s_claim_json, 0, 1, 0, true);
+            ESP_LOGI(TAG, "sent publish successful, msg_id=%d", msg_id);
+}
 
 /*
  * @brief Event handler registered to receive MQTT events
@@ -43,33 +113,183 @@ extern const uint8_t ca_crt_end[] asm("_binary_ca_crt_end");
  * @param event_id The id for the received event.
  * @param event_data The data for the event, esp_mqtt_event_handle_t.
  */
-static void retry_claim(void *arg){
-    ESP_LOGI(TAG,"Retrying claim.");
-    int msg_id = esp_mqtt_client_enqueue(s_client, "iot/v1/claim/request", s_claim_json, 0, 1, 0, true);
-            ESP_LOGI(TAG, "sent publish successful, msg_id=%d", msg_id);
+static void handle_claim_response(esp_mqtt_event_handle_t event){
+    cJSON* root = cJSON_ParseWithLength(event->data, event->data_len);
+               if(root == NULL){
+                   ESP_LOGE(TAG, "ERROR in parsing response");
+                      return;
+               }
+               cJSON* statusItem = cJSON_GetObjectItem(root, "status");
+             if(cJSON_IsString(statusItem)){
+               if(strcmp("credentials", statusItem->valuestring) == 0){
+                   cJSON* username = cJSON_GetObjectItem(root, "username");
+                  cJSON *password = cJSON_GetObjectItem(root, "password");
+                  if(cJSON_IsString(username) && cJSON_IsString(password)){
+                      Identity identity = {0};
+                      snprintf(identity.password, sizeof(identity.password),"%s", password->valuestring);
+                      snprintf(identity.username, sizeof(identity.username),"%s", username->valuestring);
+                      if(dev_store_save_identity(&identity)== ESP_OK){
+                          ESP_LOGI(TAG,"%s and password saved",username->valuestring);
+                          esp_restart();
+                      }else{
+
+                          ESP_LOGE(TAG,"%s and password were not saved",username->valuestring);
+                      }
+
+
+                  }
+               }else if(strcmp("pending", statusItem->valuestring) == 0){
+
+                   cJSON* retryAfter = cJSON_GetObjectItem(root, "retryAfter");
+                   if(cJSON_IsNumber(retryAfter)){
+                       ESP_LOGI(TAG, "Status still pending waiting %d", retryAfter->valueint);
+                       esp_err_t result = esp_timer_start_once(s_retry_timer, retryAfter->valueint * 1000000ULL);
+                      if(result == ESP_ERR_INVALID_STATE){
+                          ESP_LOGW(TAG,"Timer was already set.");
+                      }
+                   }
+               }else{
+                   cJSON* message = cJSON_GetObjectItem(root, "message");
+                   if(cJSON_IsString(message)){
+                       ESP_LOGW(TAG,"Error status: %s",message->valuestring);
+                   }
+               }
+             }
+
+               cJSON_Delete(root);
 }
 
+static void send_config_ack(int version, const char *error){
+    cJSON* ack = cJSON_CreateObject();
+    if(ack == NULL){
+        ESP_LOGE(TAG, "ERROR in makeing new json object");
+        return;
+    }
+    cJSON_AddNumberToObject(ack, "version", version);
+    cJSON_AddBoolToObject(ack, "accepted", error == NULL);
+    if(error == NULL){
+        cJSON_AddNullToObject(ack, "error");
+    }else{
+        cJSON_AddStringToObject(ack, "error", error);
+    }
+    char *json = cJSON_PrintUnformatted(ack);
+    cJSON_Delete(ack);
+    if(json == NULL){
+        return;
+    }
+    int msg_id = esp_mqtt_client_publish(s_client, s_config_ack_topic, json, 0, 1, 0);
+    cJSON_free(json);
+    ESP_LOGI(TAG, "Config ack sent, msg_id=%d", msg_id);
+}
 
+static void handle_config(esp_mqtt_event_handle_t event){
+    // empty retained message = device was disabled, rule 5 in docs/konfigurace.md
+    if(event->data_len == 0){
+        ESP_LOGI(TAG, "Empty config ignored");
+        return;
+    }
+    cJSON* root = cJSON_ParseWithLength(event->data, event->data_len);
+    if(root == NULL){
+        ESP_LOGE(TAG, "ERROR in parsing config");
+        return;
+    }
+    cJSON* version = cJSON_GetObjectItem(root, "version");
+    if(!cJSON_IsNumber(version)){
+        ESP_LOGE(TAG, "Config without version");
+        cJSON_Delete(root);
+        return;
+    }
+    // same version arrives as retained on every connect: nothing to do, no ack
+    if(version->valueint == s_config.version){
+        cJSON_Delete(root);
+        return;
+    }
+
+    // validate into a copy so a bad config keeps the old one
+    Config cfg = s_config;
+    cfg.version = version->valueint;
+    // channels missing from the message fall back to firmware defaults
+    cfg.temp_enable = true;
+    cfg.temp_deadband = 0;
+    cfg.hum_enable = true;
+    cfg.hum_deadband = 0;
+    const char *error = NULL;
+
+    cJSON* interval = cJSON_GetObjectItem(root, "interval");
+    cJSON* max_silence = cJSON_GetObjectItem(root, "maxSilence");
+    if(!cJSON_IsNumber(interval) || interval->valueint < 10 || interval->valueint > 86400){
+        error = "interval out of range";
+    }else if(!cJSON_IsNumber(max_silence) || max_silence->valueint < interval->valueint || max_silence->valueint > 86400){
+        error = "maxSilence out of range";
+    }else{
+        cfg.interval = interval->valueint;
+        cfg.max_silence = max_silence->valueint;
+    }
+
+    cJSON* channels = cJSON_GetObjectItem(root, "channels");
+    cJSON* sensors = cJSON_GetObjectItem(channels, "sensors");
+    cJSON* sensor;
+    cJSON_ArrayForEach(sensor, sensors){
+        if(error != NULL){
+            break;
+        }
+        cJSON* channel = cJSON_GetObjectItem(sensor, "channel");
+        cJSON* enabled = cJSON_GetObjectItem(sensor, "enabled");
+        cJSON* deadband = cJSON_GetObjectItem(sensor, "deadband");
+        if(!cJSON_IsString(channel)){
+            error = "channel without name";
+        }else if(strcmp(channel->valuestring, "temp1") != 0 && strcmp(channel->valuestring, "hum1") != 0){
+            continue; // channel this device does not have, rule 7
+        }else if(!cJSON_IsBool(enabled) || !cJSON_IsNumber(deadband) || deadband->valuedouble < 0){
+            error = "invalid channel settings";
+        }else if(strcmp(channel->valuestring, "temp1") == 0){
+            cfg.temp_enable = cJSON_IsTrue(enabled);
+            cfg.temp_deadband = deadband->valuedouble;
+        }else{
+            cfg.hum_enable = cJSON_IsTrue(enabled);
+            cfg.hum_deadband = deadband->valuedouble;
+        }
+    }
+
+    if(error == NULL){
+        s_config = cfg;
+        ESP_LOGI(TAG, "Config version %d applied, interval %" PRIu32 " s", s_config.version, s_config.interval);
+        // config is in use even if saving fails; after a restart it simply arrives again as retained
+        if(dev_store_save_config(&s_config) != ESP_OK){
+            ESP_LOGE(TAG, "Config version %d not saved", s_config.version);
+        }
+    }else{
+        ESP_LOGW(TAG, "Config version %d rejected: %s", cfg.version, error);
+    }
+    send_config_ack(cfg.version, error);
+    cJSON_Delete(root);
+}
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
     ESP_LOGD(TAG, "Event dispatched from event loop base=%s, event_id=%" PRIi32, base, event_id);
     esp_mqtt_event_handle_t event = event_data;
     esp_mqtt_client_handle_t client = event->client;
     int msg_id;
+    int msg_id2;
     switch ((esp_mqtt_event_id_t)event_id) {
     case MQTT_EVENT_CONNECTED:
 
         ESP_LOGI(TAG, "MQTT_EVENT_CONNECTED");
         if(s_has_identity == true){
-            msg_id = esp_mqtt_client_publish(client, s_status_topic , "online", 0, 1, 1);
+            msg_id = esp_mqtt_client_publish(s_client, s_status_topic , "online", 0, 1, 1);
+            msg_id2 = esp_mqtt_client_subscribe(s_client, s_config_topic,1 );
+
+            ESP_LOGI(TAG, "Subsribe to config, msg_id=%d", msg_id2);
         }else{
-        msg_id = esp_mqtt_client_subscribe(client, s_claim_topic,1 );
+        msg_id = esp_mqtt_client_subscribe(s_client, s_claim_topic,1 );
         ESP_LOGI(TAG, "sent subscribe successful, msg_id=%d", msg_id);
         }
-
+        s_connected = true;
         break;
+
     case MQTT_EVENT_DISCONNECTED:
         ESP_LOGI(TAG, "MQTT_EVENT_DISCONNECTED");
+        s_connected = false;
         break;
 
     case MQTT_EVENT_SUBSCRIBED:
@@ -78,9 +298,11 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
             ESP_LOGE(TAG,"broker refused connection");
             break;
         }
-        msg_id = esp_mqtt_client_publish(client, "iot/v1/claim/request", s_claim_json, 0, 1, 0);
-        ESP_LOGI(TAG, "sent publish successful, msg_id=%d", msg_id);
-        break;
+        if(!s_has_identity){
+            msg_id = esp_mqtt_client_publish(client, "iot/v1/claim/request", s_claim_json, 0, 1, 0);
+                    ESP_LOGI(TAG, "sent publish successful, msg_id=%d", msg_id);
+        }
+                break;
     case MQTT_EVENT_UNSUBSCRIBED:
         ESP_LOGI(TAG, "MQTT_EVENT_UNSUBSCRIBED, msg_id=%d", event->msg_id);
         break;
@@ -94,52 +316,11 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         printf("TOPIC=%.*s\r\n", event->topic_len, event->topic);
 
         if(event->topic_len == strlen(s_claim_topic) && strncmp(event->topic, s_claim_topic, event->topic_len) == 0){
-           cJSON* root = cJSON_ParseWithLength(event->data, event->data_len);
-           if(root == NULL){
-               ESP_LOGE(TAG, "ERROR in parsing response");
-                  break;
-           }
-           cJSON* statusItem = cJSON_GetObjectItem(root, "status");
-         if(cJSON_IsString(statusItem)){
-           if(strcmp("credentials", statusItem->valuestring) == 0){
-               cJSON* username = cJSON_GetObjectItem(root, "username");
-              cJSON *password = cJSON_GetObjectItem(root, "password");
-              if(cJSON_IsString(username) && cJSON_IsString(password)){
-                  Identity identity = {0};
-                  snprintf(identity.password, sizeof(identity.password),"%s", password->valuestring);
-                  snprintf(identity.username, sizeof(identity.username),"%s", username->valuestring);
-                  if(dev_store_save_identity(&identity)== ESP_OK){
-                      ESP_LOGI(TAG,"%s and password saved",username->valuestring);
-                      esp_restart();
-                  }else{
-
-                      ESP_LOGE(TAG,"%s and password were not saved",username->valuestring);
-                  }
-
-
-              }
-           }else if(strcmp("pending", statusItem->valuestring) == 0){
-
-               cJSON* retryAfter = cJSON_GetObjectItem(root, "retryAfter");
-               if(cJSON_IsNumber(retryAfter)){
-                   ESP_LOGI(TAG, "Status still pending waiting %d", retryAfter->valueint);
-                   esp_err_t result = esp_timer_start_once(s_retry_timer, retryAfter->valueint * 1000000ULL);
-                  if(result == ESP_ERR_INVALID_STATE){
-                      ESP_LOGW(TAG,"Timer was already set.");
-                  }
-               }
-           }else{
-               cJSON* message = cJSON_GetObjectItem(root, "message");
-               if(cJSON_IsString(message)){
-                   ESP_LOGW(TAG,"Error status: %s",message->valuestring);
-               }
-           }
-         }
-
-           cJSON_Delete(root);
+            handle_claim_response(event);
+        }else if(event->topic_len == strlen(s_config_topic) && strncmp(event->topic, s_config_topic, event->topic_len) == 0){
+            handle_config(event);
         }else{
             ESP_LOGI(TAG,"wrong topic or message");
-            break;
         }
 
         break;
@@ -154,6 +335,10 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
             ESP_LOGI(TAG, "Connection refused error: 0x%x", event->error_handle->connect_return_code);
             if(s_has_identity && (event->error_handle->connect_return_code == MQTT_CONNECTION_REFUSE_BAD_USERNAME || event->error_handle->connect_return_code == MQTT_CONNECTION_REFUSE_NOT_AUTHORIZED)){
                 ESP_LOGW(TAG,"Broker refused log-in going back into claim status.");
+                // backend numbers config versions from 1 again after a new claim
+                if(dev_store_delete_config() != ESP_OK){
+                    ESP_LOGE(TAG, "failed to delete config");
+                }
                 if(dev_store_delete_identity()==ESP_OK){
                     esp_restart();
                 }else{
@@ -220,10 +405,23 @@ void mqtt_app_start(void)
                  .retain = 1,
                },
            };
-       esp_mqtt_client_handle_t client = esp_mqtt_client_init(&mqtt_status);
+
+       snprintf(s_config_topic, sizeof s_config_topic,"iot/v1/%s/config", s_identity.username);
+       snprintf(s_config_ack_topic, sizeof s_config_ack_topic,"iot/v1/%s/config/ack", s_identity.username);
+       snprintf(s_telemetry_topic, sizeof s_telemetry_topic,"iot/v1/%s/telemetry", s_identity.username);
+       // load before the client starts, so the retained config is compared against the saved one
+       esp_err_t cfg_err = dev_store_load_config(&s_config);
+       if(cfg_err == ESP_OK){
+           ESP_LOGI(TAG, "Loaded config version %d, interval %" PRIu32 " s", s_config.version, s_config.interval);
+       }else if(cfg_err == ESP_ERR_NVS_NOT_FOUND){
+           ESP_LOGI(TAG, "No saved config, using defaults");
+       }else{
+           ESP_LOGW(TAG, "Saved config not loaded (%s), using defaults", esp_err_to_name(cfg_err));
+       }
+       s_client = esp_mqtt_client_init(&mqtt_status);
                /* The last argument may be used to pass data to the event handler, in this example mqtt_event_handler */
-               esp_mqtt_client_register_event(client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
-               esp_mqtt_client_start(client);
+               esp_mqtt_client_register_event(s_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
+               esp_mqtt_client_start(s_client);
     }else if(result == ESP_ERR_NVS_NOT_FOUND){
         const esp_timer_create_args_t args = {
            .callback = retry_claim,

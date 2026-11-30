@@ -1,6 +1,6 @@
 
 #pragma once
-
+#include <stdbool.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +21,16 @@ typedef struct {
     char username[USERNAME_SIZE];
 } Identity;
 
+typedef struct {
+    int version;
+    uint32_t interval;
+    uint32_t max_silence;
+    bool hum_enable;
+    bool temp_enable;
+    float hum_deadband;
+    float temp_deadband;
+}Config;
+
 void test_dev_store(void);
 
 esp_err_t dev_store_save_identity(const Identity*);
@@ -28,6 +38,10 @@ esp_err_t  dev_store_load_identity(Identity*);
 esp_err_t  dev_store_delete_identity(void);
 esp_err_t dev_store_get_secret(char*, size_t);
 esp_err_t dev_store_get_hardware_id(char mac_out[static USERNAME_SIZE]);
+
+esp_err_t dev_store_save_config(const Config*);
+esp_err_t  dev_store_load_config(Config*);
+esp_err_t  dev_store_delete_config(void);
 #ifdef __cplusplus
 }
 #endif

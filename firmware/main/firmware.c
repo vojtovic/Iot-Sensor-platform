@@ -31,18 +31,23 @@ static const char *TAG = "example";
 
 void dht_test(void *pvParameters)
 {
-    float temperature, humidity;
+    float temperature = 0, humidity = 0;
 
     while (1)
     {
-        if (dht_read_float_data(SENSOR_TYPE, CONFIG_EXAMPLE_DATA_GPIO, &humidity, &temperature) == ESP_OK)
+        bool ok = dht_read_float_data(SENSOR_TYPE, CONFIG_EXAMPLE_DATA_GPIO, &humidity, &temperature) == ESP_OK;
+        if (ok)
             printf("Humidity: %.1f%% Temp: %.1fC\n", humidity, temperature);
         else
             printf("Could not read data from sensor\n");
 
+        esp_err_t err = net_mqtt_publish_telemetry(temperature, humidity, ok);
+        if (err != ESP_OK)
+            ESP_LOGW(TAG, "Telemetry not sent: %s", esp_err_to_name(err));
+
         // If you read the sensor data too often, it will heat up
         // http://www.kandrsmith.org/RJS/Misc/Hygrometers/dht_sht_how_fast.html
-        vTaskDelay(pdMS_TO_TICKS(CONFIG_TIME_BETWEEN_MEASUREMENTS));
+        vTaskDelay(pdMS_TO_TICKS(net_mqtt_get_interval_ms()));
     }
 }
 
