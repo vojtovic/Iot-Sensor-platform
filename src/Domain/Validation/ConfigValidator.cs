@@ -19,14 +19,6 @@ public class ConfigValidator : IConfigValidator
         {
             return "message channel can not be null";
         }
-        if (message.Interval > 86400 || message.Interval < 10)
-        {
-            return "interval has to be bigger than 10 and smaller than 86400";
-        }
-        if (message.MaxSilence > 86400 || message.MaxSilence < message.Interval)
-        {
-            return "max silence has to be smaller than 86400 and bigger than message interval";
-        }
         if (message.Channels.Sensors is null)
         {
             return "message channel sensors can not be null";
@@ -37,6 +29,19 @@ public class ConfigValidator : IConfigValidator
             {
                 return $"message channel sensor can not be duplicit : {c.Channel}";
             }
+            if (c.Interval > 86400 || c.Interval < 10)
+            {
+                return $"Channel: {c.Channel} interval has to be bigger than 10 and smaller than 86400";
+            }
+            // disabled channels count too, so enabling one later can't break the rule
+            if (message.MaxSilence < c.Interval)
+            {
+                return $"max silence has to be bigger than interval of channel {c.Channel}";
+            }
+        }
+        if (message.MaxSilence > 86400)
+        {
+            return "max silence has to be smaller than 86400";
         }
 
 

@@ -554,7 +554,6 @@ namespace api.Endpoints
                     ConfigMessageDto resultMessage = new()
                     {
                         Version = config.Version,
-                        Interval = jsonPayload.Interval,
                         MaxSilence = jsonPayload.MaxSilence,
                         Channels = new ChannelConfigDto
                         {
@@ -564,6 +563,7 @@ namespace api.Endpoints
                                     Enabled = c.Enabled,
                                     Deadband = c.Deadband,
                                     Channel = c.Channel,
+                                    Interval = c.Interval,
                                 })
                                 .ToList(),
                         },
@@ -573,6 +573,8 @@ namespace api.Endpoints
                         CreatedAt = config.CreatedAt,
                         SentAt = config.SentAt,
                         AcknowledgedAt = config.Acknowledged,
+                        RejectedAt = config.Rejected,
+                        Error = config.Error,
                     };
 
                     ConfigDto configResult = new() { Message = resultMessage, Time = resultTime };
@@ -644,14 +646,14 @@ namespace api.Endpoints
 
                     ConfigMessage resultMessage = new ConfigMessage(
                         newVersion,
-                        request.Message.Interval,
                         request.Message.MaxSilence,
                         new ChannelConfig(
                             request
                                 .Message.Channels.Sensors.Select(c => new SensorConfig(
                                     c.Enabled,
                                     c.Deadband,
-                                    c.Channel
+                                    c.Channel,
+                                    c.Interval
                                 ))
                                 .ToList()
                         )

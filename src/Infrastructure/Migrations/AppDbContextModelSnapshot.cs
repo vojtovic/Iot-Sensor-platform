@@ -214,10 +214,18 @@ namespace Infrastructure.Migrations
                         .HasColumnType("integer")
                         .HasColumnName("device_id");
 
+                    b.Property<string>("Error")
+                        .HasColumnType("text")
+                        .HasColumnName("error");
+
                     b.Property<string>("Payload")
                         .IsRequired()
                         .HasColumnType("jsonb")
                         .HasColumnName("payload");
+
+                    b.Property<DateTimeOffset?>("Rejected")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("rejected");
 
                     b.Property<DateTimeOffset?>("SentAt")
                         .HasColumnType("timestamp with time zone")

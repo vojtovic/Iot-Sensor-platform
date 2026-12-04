@@ -10,4 +10,6 @@ public class DeviceConfiguration
     public DateTimeOffset? CreatedAt { get; set; }
     public DateTimeOffset? SentAt { get; set; }
     public DateTimeOffset? Acknowledged { get; set; }
+    public DateTimeOffset? Rejected { get; set; }
+    public string? Error { get; set; }
 }

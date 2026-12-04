@@ -24,7 +24,7 @@ else
     {
     <table class="table">
         <thead>
-            <tr><th>Version</th><th>CreatedAt</th><th>SentAt</th><th>AcknowledgetAt</th></tr>
+            <tr><th>Version</th><th>CreatedAt</th><th>SentAt</th><th>AcknowledgetAt</th><th>Device</th></tr>
         </thead>
         <tbody>
         <tr>
@@ -32,24 +32,34 @@ else
         <td>@config.Time.CreatedAt</td>
         <td>@config.Time.SentAt</td>
         <td>@config.Time.AcknowledgedAt</td>
+        <td>
+            @if (config.Time.AcknowledgedAt is not null)
+            {
+                <span class="badge text-bg-success">Accepted</span>
+            }
+            else if (config.Time.RejectedAt is not null)
+            {
+                <span class="badge text-bg-danger">Rejected</span>
+                <div>@config.Time.RejectedAt: @config.Time.Error</div>
+            }
+            else
+            {
+                <span class="badge text-bg-secondary">Waiting</span>
+            }
+        </td>
         </tr>
         </tbody>
         <thead>
-            <tr><th>Interval</th><th>MaxSilence</th></tr>
+            <tr><th>MaxSilence</th></tr>
         </thead>
 
         <tbody>
         <tr>
-
-            <td>
-            <label>Interval (s)</label>
-            <input type="number" class="form-control" @bind="config.Message.Interval"></td>
-
             <td> <label>Max Silence (s)</label><input type="number" class="form-control" @bind="config.Message.MaxSilence"></td>
             </tr>
         </tbody>
         <thead>
-            <tr><th>Channel</th><th>Enabled</th><th>Deadband</th></tr>
+            <tr><th>Channel</th><th>Enabled</th><th>Deadband</th><th>Interval</th></tr>
         </thead>
         <tbody>
 @foreach (var s in config.Message.Channels.Sensors)
@@ -59,6 +69,7 @@ else
                     <td><label>Enabled</label>
                     <input type="checkbox" class="form-check-input" @bind="s.Enabled"></td>
                     <td><label>Deadband</label> <input type="number" step="any" class="form-control" @bind="s.Deadband"></td>
+                    <td><label>Interval (s)</label> <input type="number" class="form-control" @bind="s.Interval"></td>
 
                 </tr>
                 }

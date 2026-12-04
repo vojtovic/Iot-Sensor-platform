@@ -595,12 +595,11 @@ public class ClaimService(
         {
             ConfigMessage resultMessage = new ConfigMessage(
                 1,
-                60,
                 900,
                 new ChannelConfig(
                     device
                         .Sensors.Where(s => s.ChannelStatus != ChannelStatus.Declined)
-                        .Select(c => new SensorConfig(true, 0, c.Channel))
+                        .Select(c => new SensorConfig(true, 0, c.Channel, 60))
                         .ToList()
                 )
             );

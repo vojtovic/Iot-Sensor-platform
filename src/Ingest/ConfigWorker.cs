@@ -62,15 +62,23 @@ public class ConfigWorker(
                         logger.LogWarning("Unknown device or configuration version");
                         return;
                     }
-                    if (jsonPayload.Accepted && deviceConfig.Acknowledged is null)
+                    if (jsonPayload.Accepted)
                     {
-                        deviceConfig.Acknowledged = DateTimeOffset.UtcNow;
+                        deviceConfig.Acknowledged ??= DateTimeOffset.UtcNow;
+                        // e.g. rejected by old firmware, accepted after a reflash
+                        deviceConfig.Rejected = null;
+                        deviceConfig.Error = null;
                     }
-                    if (!jsonPayload.Accepted)
+                    else
                     {
-                        logger.LogWarning("Not accepted");
-                        logger.LogWarning("Error: {Error}", jsonPayload.Error);
-                        return;
+                        logger.LogWarning(
+                            "Config version {Version} rejected: {Error}",
+                            jsonPayload.Version,
+                            jsonPayload.Error
+                        );
+                        // the retained config is rejected again on every reconnect; keep the first time
+                        deviceConfig.Rejected ??= DateTimeOffset.UtcNow;
+                        deviceConfig.Error = jsonPayload.Error;
                     }
 
                     await iot.SaveChangesAsync(stoppingToken);
