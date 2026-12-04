@@ -23,10 +23,11 @@ typedef struct {
 
 typedef struct {
     int version;
-    uint32_t interval;
     uint32_t max_silence;
     bool hum_enable;
     bool temp_enable;
+    int hum_interval;
+    int temp_interval;
     float hum_deadband;
     float temp_deadband;
 }Config;

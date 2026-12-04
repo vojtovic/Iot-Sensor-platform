@@ -15,7 +15,8 @@
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 #include "dev_store.h"
-
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "mqtt_client.h"
 #include <stdbool.h>
 
@@ -38,26 +39,28 @@ static Config s_config = {
     .temp_deadband = 0,
     .temp_enable = true,
     .hum_enable = true,
-    .interval = 60,
+    .hum_interval = 10,
+    .temp_interval = 10,
     .max_silence = 900,
     .version = 0
 };
 /* CA certificate of the local Mosquitto broker (ca.crt) */
 extern const uint8_t ca_crt_start[] asm("_binary_ca_crt_start");
 extern const uint8_t ca_crt_end[] asm("_binary_ca_crt_end");
+static SemaphoreHandle_t semaphore;
 
 
 
+// shortcut: both channels go out at the shorter interval, until per-channel scheduling replaces this
 
-uint32_t net_mqtt_get_interval_ms(void){
 
-    return s_config.interval*1000;
-
-}
-
-esp_err_t net_mqtt_publish_telemetry(float temp, float hum, bool ok){
+esp_err_t net_mqtt_publish_telemetry(float temp, bool send_temp, float hum, bool send_hum, bool ok){
     if(!s_connected || !s_has_identity){
         return ESP_ERR_INVALID_STATE;
+    }
+    if(!send_temp && !send_hum){
+        ESP_LOGI(TAG,"no channel to send");
+        return ESP_OK;
     }
     cJSON* root = cJSON_CreateObject();
       if(root == NULL){
@@ -66,7 +69,10 @@ esp_err_t net_mqtt_publish_telemetry(float temp, float hum, bool ok){
       }
       cJSON_AddNumberToObject(root, "seq", s_seq);
       cJSON* readings =cJSON_AddArrayToObject(root, "readings");
+      if(send_temp){
       cJSON *temp_obj = cJSON_CreateObject();
+
+
       cJSON_AddStringToObject(temp_obj, "channel", "temp1");
           cJSON_AddNumberToObject(temp_obj, "value", temp);
           if(ok){
@@ -75,6 +81,9 @@ esp_err_t net_mqtt_publish_telemetry(float temp, float hum, bool ok){
               cJSON_AddStringToObject(temp_obj, "status", "error");
           }
       cJSON_AddItemToArray(readings, temp_obj);
+      }
+      if(send_hum){
+
       cJSON *hum_obj = cJSON_CreateObject();
       cJSON_AddStringToObject(hum_obj, "channel", "hum1");
           cJSON_AddNumberToObject(hum_obj, "value", hum);
@@ -84,6 +93,7 @@ esp_err_t net_mqtt_publish_telemetry(float temp, float hum, bool ok){
               cJSON_AddStringToObject(hum_obj, "status", "error");
           }
       cJSON_AddItemToArray(readings, hum_obj);
+      }
       char *json = cJSON_PrintUnformatted(root);
       cJSON_Delete(root);
       if(json == NULL){
@@ -211,20 +221,11 @@ static void handle_config(esp_mqtt_event_handle_t event){
     // channels missing from the message fall back to firmware defaults
     cfg.temp_enable = true;
     cfg.temp_deadband = 0;
+    cfg.temp_interval = 10;
     cfg.hum_enable = true;
     cfg.hum_deadband = 0;
+    cfg.hum_interval = 10;
     const char *error = NULL;
-
-    cJSON* interval = cJSON_GetObjectItem(root, "interval");
-    cJSON* max_silence = cJSON_GetObjectItem(root, "maxSilence");
-    if(!cJSON_IsNumber(interval) || interval->valueint < 10 || interval->valueint > 86400){
-        error = "interval out of range";
-    }else if(!cJSON_IsNumber(max_silence) || max_silence->valueint < interval->valueint || max_silence->valueint > 86400){
-        error = "maxSilence out of range";
-    }else{
-        cfg.interval = interval->valueint;
-        cfg.max_silence = max_silence->valueint;
-    }
 
     cJSON* channels = cJSON_GetObjectItem(root, "channels");
     cJSON* sensors = cJSON_GetObjectItem(channels, "sensors");
@@ -236,8 +237,11 @@ static void handle_config(esp_mqtt_event_handle_t event){
         cJSON* channel = cJSON_GetObjectItem(sensor, "channel");
         cJSON* enabled = cJSON_GetObjectItem(sensor, "enabled");
         cJSON* deadband = cJSON_GetObjectItem(sensor, "deadband");
+        cJSON* interval = cJSON_GetObjectItem(sensor, "interval");
         if(!cJSON_IsString(channel)){
             error = "channel without name";
+        }else if(!cJSON_IsNumber(interval) || interval->valueint <2){
+            error = "interval out of range";
         }else if(strcmp(channel->valuestring, "temp1") != 0 && strcmp(channel->valuestring, "hum1") != 0){
             continue; // channel this device does not have, rule 7
         }else if(!cJSON_IsBool(enabled) || !cJSON_IsNumber(deadband) || deadband->valuedouble < 0){
@@ -245,15 +249,29 @@ static void handle_config(esp_mqtt_event_handle_t event){
         }else if(strcmp(channel->valuestring, "temp1") == 0){
             cfg.temp_enable = cJSON_IsTrue(enabled);
             cfg.temp_deadband = deadband->valuedouble;
+            cfg.temp_interval = interval->valueint;
         }else{
             cfg.hum_enable = cJSON_IsTrue(enabled);
             cfg.hum_deadband = deadband->valuedouble;
+            cfg.hum_interval = interval->valueint;
+        }
+    }
+
+    // only a sanity check; the relation to the intervals is a backend rule
+    cJSON* max_silence = cJSON_GetObjectItem(root, "maxSilence");
+    if(error == NULL){
+        if(!cJSON_IsNumber(max_silence) || max_silence->valueint < 1){
+            error = "maxSilence out of range";
+        }else{
+            cfg.max_silence = max_silence->valueint;
         }
     }
 
     if(error == NULL){
+        xSemaphoreTake(semaphore, portMAX_DELAY);
         s_config = cfg;
-        ESP_LOGI(TAG, "Config version %d applied, interval %" PRIu32 " s", s_config.version, s_config.interval);
+        xSemaphoreGive(semaphore);
+        ESP_LOGI(TAG, "Config version %d applied, temp %d s, hum %d s", s_config.version, s_config.temp_interval, s_config.hum_interval);
         // config is in use even if saving fails; after a restart it simply arrives again as retained
         if(dev_store_save_config(&s_config) != ESP_OK){
             ESP_LOGE(TAG, "Config version %d not saved", s_config.version);
@@ -380,10 +398,22 @@ static char *build_claim_request(const char *hw_id, const char *secret){
    cJSON_Delete(root);
   return json;
 }
+void net_mqtt_get_config(Config *out){
+    xSemaphoreTake(semaphore, portMAX_DELAY);
+    *out = s_config;
+    xSemaphoreGive(semaphore);
+
+}
 
 void mqtt_app_start(void)
 {
     esp_err_t result = dev_store_load_identity(&s_identity);
+    semaphore = xSemaphoreCreateMutex();
+                if( semaphore == NULL )
+                   {
+                       ESP_LOGE(TAG,"Error in creating semathore");
+                       return;
+                   }
     if(result== ESP_OK){
        s_has_identity = true;
        snprintf(s_status_topic, sizeof(s_status_topic), "iot/v1/%s/status", s_identity.username);
@@ -412,7 +442,7 @@ void mqtt_app_start(void)
        // load before the client starts, so the retained config is compared against the saved one
        esp_err_t cfg_err = dev_store_load_config(&s_config);
        if(cfg_err == ESP_OK){
-           ESP_LOGI(TAG, "Loaded config version %d, interval %" PRIu32 " s", s_config.version, s_config.interval);
+           ESP_LOGI(TAG, "Loaded config version %d, temp %d s, hum %d s", s_config.version, s_config.temp_interval, s_config.hum_interval);
        }else if(cfg_err == ESP_ERR_NVS_NOT_FOUND){
            ESP_LOGI(TAG, "No saved config, using defaults");
        }else{
@@ -421,6 +451,7 @@ void mqtt_app_start(void)
        s_client = esp_mqtt_client_init(&mqtt_status);
                /* The last argument may be used to pass data to the event handler, in this example mqtt_event_handler */
                esp_mqtt_client_register_event(s_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
+
                esp_mqtt_client_start(s_client);
     }else if(result == ESP_ERR_NVS_NOT_FOUND){
         const esp_timer_create_args_t args = {
