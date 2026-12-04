@@ -24,6 +24,19 @@ if (args.Length > 2)
 {
     add = args[2];
 }
+int channelSets = 1;
+if (args.Length > 3 && int.TryParse(args[3], out int parsedSets) && parsedSets > 0)
+{
+    channelSets = parsedSets;
+}
+var channels = new List<SimChannel>();
+for (int k = 1; k <= channelSets; k++)
+{
+    channels.Add(new SimChannel($"temp{k}", "temperature", 20, 33, 0.2));
+    channels.Add(new SimChannel($"hum{k}", "humidity", 20, 90, 1));
+    // first set keeps the old "co2" name so already registered devices don't get a new channel
+    channels.Add(new SimChannel(k == 1 ? "co2" : $"co2{k}", "co2", 400, 1200, 20));
+}
 var ct = new CancellationTokenSource();
 var list = new List<Task>();
 var deviceList = new List<VirtualDevice>();
@@ -39,7 +52,7 @@ try
 {
     for (int i = 0; i < deviceCount; i++)
     {
-        var device = new VirtualDevice($"sim-{(i + 1):D5}");
+        var device = new VirtualDevice($"sim-{(i + 1):D5}", channels);
         deviceList.Add(device);
         list.Add(device.Publish_Sim_Message(interval, add, ct.Token));
         await Task.Delay(200, cts);
@@ -92,4 +105,4 @@ Console.WriteLine($"Devices: Started: {deviceList.Count} | Connected {totalConne
 Console.WriteLine($"Messages: Sent: {totalSent}| Failed :{totalFailed}");
 Console.WriteLine($"Throughput:{messagePerSec:F2} msg/s");
 Console.WriteLine($"avgTime: {avgTime:F2}, p95Time: {p95Time:F2} , maxTime: {maxTime:F2} ms");
-Console.WriteLine($"measuremants: {totalSent * 3}");
+Console.WriteLine($"measuremants: {deviceList.Sum(d => d.Measurements)}");

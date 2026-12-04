@@ -6,17 +6,17 @@ using System;
 
 public class DataGenerator
 {
-    public double GenerateValue(double Min, double Max, double variance)
+    // random walk, so a deadband actually filters something
+    public double NextValue(double previous, double Min, double Max, double variance)
     {
-        var value = Min + Random.Shared.NextDouble() * (Max - Min);
-        value += Random.Shared.NextDouble() * variance;
-        value -= Random.Shared.NextDouble() * variance;
-        value = Math.Round(value, 3);
-        if (Random.Shared.Next(100) == 0)
-        {
-            value = 10000;
-        }
-        return value;
+        var value = previous + (Random.Shared.NextDouble() * 2 - 1) * variance;
+        return Math.Round(Math.Clamp(value, Min, Max), 3);
+    }
+
+    // occasional bad value for the validator; not stored as walk state
+    public double WithOutlier(double value)
+    {
+        return Random.Shared.Next(100) == 0 ? 10000 : value;
     }
 
     public string? GenerateStatus()

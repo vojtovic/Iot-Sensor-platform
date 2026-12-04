@@ -22,35 +22,119 @@ public class Message
     public List<Reading> Readings { get; set; } = new();
 };
 
-public class VirtualDevice(string hardwareId)
+public record SimChannel(string Channel, string Type, double Min, double Max, double Variance);
+
+class ChannelState(SimChannel def)
+{
+    public SimChannel Def { get; } = def;
+    public double Value { get; set; } = def.Min + Random.Shared.NextDouble() * (def.Max - def.Min);
+    public double? LastSentValue { get; set; }
+    public DateTimeOffset? LastSentAt { get; set; }
+    public DateTimeOffset NextDue { get; set; } = DateTimeOffset.MinValue;
+}
+
+public class VirtualDevice(string hardwareId, IReadOnlyList<SimChannel> channels)
 {
     public int Sent { get; private set; }
     public int Failed { get; private set; }
+    public int Measurements { get; private set; }
     public bool Connected { get; private set; }
     private int i = 0;
     public List<double> Times = new List<double>();
+    private readonly List<ChannelState> states = channels.Select(c => new ChannelState(c)).ToList();
+
+    // written by the MQTT receive handler, read by the send loop; swapped as a whole object
+    private volatile ConfigMessage? config;
+    private volatile ConfigMessage? pendingAck;
+    private int appliedVersion;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
     };
 
-    private string Serializer()
+    private string? Serializer(int defaultInterval)
     {
-        var value = new DataGenerator();
+        var generator = new DataGenerator();
+        var cfg = config;
+        var now = DateTimeOffset.UtcNow;
+        if (cfg is not null && cfg.Version != appliedVersion)
+        {
+            // new intervals take effect now, not after the old interval runs out
+            appliedVersion = cfg.Version;
+            foreach (var s in states)
+            {
+                s.NextDue = now;
+            }
+        }
+        var readings = new List<Reading>();
+        foreach (var s in states)
+        {
+            var sc = cfg?.Channels?.Sensors.FirstOrDefault(c => c.Channel == s.Def.Channel);
+            if (sc is { Enabled: false } || now < s.NextDue)
+            {
+                continue;
+            }
+            // configs stored before per-channel intervals deserialize with 0
+            s.NextDue = now.AddSeconds(sc is { Interval: > 0 } ? sc.Interval : defaultInterval);
+            s.Value = generator.NextValue(s.Value, s.Def.Min, s.Def.Max, s.Def.Variance);
+
+            bool changed = s.LastSentValue is null || Math.Abs(s.Value - s.LastSentValue.Value) >= (sc?.Deadband ?? 0);
+            bool silentTooLong = s.LastSentAt is null || now - s.LastSentAt >= TimeSpan.FromSeconds(cfg?.MaxSilence ?? 0);
+            if (!changed && !silentTooLong)
+            {
+                continue;
+            }
+            s.LastSentValue = s.Value;
+            s.LastSentAt = now;
+            readings.Add(new Reading(s.Def.Channel, generator.WithOutlier(s.Value), generator.GenerateStatus()));
+        }
+        if (readings.Count == 0)
+        {
+            return null;
+        }
+
         var massage = new Message
         {
-            Ts = DateTime.UtcNow,
+            Ts = now,
             Seq = i,
-            Readings = new List<Reading>
-            {
-                new Reading("temp1", value.GenerateValue(20, 33, 0.2), value.GenerateStatus()),
-                new Reading("hum1", value.GenerateValue(20, 90, 5), value.GenerateStatus()),
-                new Reading("co2", value.GenerateValue(400, 1200, 20), value.GenerateStatus()),
-            },
+            Readings = readings,
         };
-
         i++;
+        Measurements += readings.Count;
         return JsonSerializer.Serialize(massage, JsonOptions);
+    }
+
+    private void HandleConfig(string payload)
+    {
+        ConfigMessage? msg;
+        try
+        {
+            msg = JsonSerializer.Deserialize<ConfigMessage>(payload, JsonOptionsRead);
+        }
+        catch (JsonException ex)
+        {
+            Console.WriteLine($"{hardwareId}: invalid config: {ex.Message}");
+            return;
+        }
+        // the retained config comes again after every reconnect
+        if (msg?.Channels?.Sensors is null || msg.Version == config?.Version)
+        {
+            return;
+        }
+        config = msg;
+        pendingAck = msg;
+        Console.WriteLine($"{hardwareId}: config version {msg.Version} applied");
+    }
+
+    private MqttApplicationMessage CreateAck(int version)
+    {
+        var ack = new { version, accepted = true, error = (string?)null };
+        return new MqttApplicationMessageBuilder()
+            .WithTopic($"iot/v1/{hardwareId}/config/ack")
+            .WithPayload(JsonSerializer.Serialize(ack, JsonOptions))
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+            .Build();
     }
 
     private static readonly JsonSerializerOptions JsonOptionsRead = new()
@@ -59,11 +143,16 @@ public class VirtualDevice(string hardwareId)
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
     };
 
-    public MqttApplicationMessage Create_Message()
+    public MqttApplicationMessage? Create_Message(int defaultInterval)
     {
+        var payload = Serializer(defaultInterval);
+        if (payload is null)
+        {
+            return null;
+        }
         return new MqttApplicationMessageBuilder()
             .WithTopic($"iot/v1/{hardwareId}/telemetry")
-            .WithPayload(Serializer())
+            .WithPayload(payload)
             .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
             .Build();
     }
@@ -142,12 +231,7 @@ public class VirtualDevice(string hardwareId)
 
     public MqttApplicationMessage CreateClaimRequest(string claimToken)
     {
-        var sensors = new List<SensorDeclaration>
-        {
-            new SensorDeclaration("temp1", "temperature"),
-            new SensorDeclaration("co2", "co2"),
-            new SensorDeclaration("hum1", "humidity"),
-        };
+        var sensors = channels.Select(c => new SensorDeclaration(c.Channel, c.Type)).ToList();
         var actuators = new List<ActuatorDeclaration>();
         var message = new ClaimRequestMessage(
             hardwareId,
@@ -199,10 +283,15 @@ public class VirtualDevice(string hardwareId)
         var taskCompletionSource = new TaskCompletionSource<string>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
+        var configTopic = $"iot/v1/{hardwareId}/config";
         mqttClient.ApplicationMessageReceivedAsync += e =>
         {
             var payload = Encoding.UTF8.GetString(e.ApplicationMessage.Payload.ToArray());
-            if (!taskCompletionSource.TrySetResult(payload))
+            if (e.ApplicationMessage.Topic == configTopic)
+            {
+                HandleConfig(payload);
+            }
+            else if (!taskCompletionSource.TrySetResult(payload))
             {
                 Console.WriteLine("Ignoring message");
             }
@@ -276,6 +365,12 @@ public class VirtualDevice(string hardwareId)
 
         var online = Online();
         var PublishAsyncResult1 = await mqttClient.PublishAsync(online, CancellationToken.None);
+        await mqttClient.SubscribeAsync(
+            new MqttClientSubscribeOptionsBuilder()
+                .WithTopicFilter(configTopic, MqttQualityOfServiceLevel.AtLeastOnce)
+                .Build(),
+            CancellationToken.None
+        );
 
         try
         {
@@ -283,7 +378,18 @@ public class VirtualDevice(string hardwareId)
             {
                 try
                 {
-                    var applicationMessage = Create_Message();
+                    // ack from the loop, not the receive handler: awaiting a QoS 1 publish there can block receiving its PUBACK
+                    if (pendingAck is { } toAck)
+                    {
+                        pendingAck = null;
+                        await mqttClient.PublishAsync(CreateAck(toAck.Version), CancellationToken.None);
+                    }
+                    var applicationMessage = Create_Message(delay);
+                    if (applicationMessage is null)
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                        continue;
+                    }
 
                     Stopwatch sw1 = Stopwatch.StartNew();
                     var PublishAsyncResult = await mqttClient.PublishAsync(
@@ -304,12 +410,12 @@ public class VirtualDevice(string hardwareId)
                         Times.Add(sw1.Elapsed.TotalMilliseconds);
                     }
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     Console.WriteLine($"{ex}");
                     Failed++;
                 }
-                await Task.Delay(TimeSpan.FromSeconds(delay), ct);
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
             }
         }
         catch (TaskCanceledException)
